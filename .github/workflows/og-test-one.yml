@@ -141,10 +141,10 @@ jobs:
             i=$((i + 1))
           done
 
-          # og-test only ever holds .github and last-run.md: anything else was left by an earlier import (before og-test
-          # stopped copying the app's code). The app's code itself is NOT copied: the copied workflows read it from the
+          # og-test only ever holds .github, last-run.md and its CLAUDE.md (the rules for chats): anything else was left by
+          # an earlier import (before og-test stopped copying the app's code). The app's code itself is NOT copied: the copied workflows read it from the
           # private source repository at build time (scripts/og-test-source.py, below).
-          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name last-run.md -exec rm -rf {} +
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name .github ! -name last-run.md ! -name CLAUDE.md -exec rm -rf {} +
           for F in "${COPY[@]}"; do cp "$SRC/.github/workflows/$F" ".github/workflows/$F"; done
           FROM_SOURCE=("${COPY[@]}")
 
@@ -218,7 +218,7 @@ jobs:
           echo "Made $BUILD_BRANCH in $SOURCE_REPO at ${SHA::7}"
           # nothing but og-test's own files and the copied .github may be committed
           git add -A
-          if git diff --cached --name-only | grep -v -E '^(\.github/|last-run\.md$)'; then
+          if git diff --cached --name-only | grep -v -E '^(\.github/|last-run\.md$|CLAUDE\.md$)'; then
             echo "::error::Files outside .github would be committed to public og-test (above). Not importing."; exit 1
           fi
 
@@ -396,7 +396,10 @@ jobs:
           echo "og-test's own files from $(git rev-parse --short "$BASE")"
           [ -f "$LOG" ] || echo "last-run.md couldn't be written (see the Write last-run.md step of $GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID)" > "$LOG"
           LOG_BLOB=$(git hash-object -w "$LOG")
-          TREE=$(printf '040000 tree %s\t.github\n100644 blob %s\tlast-run.md\n' "$GITHUB_TREE" "$LOG_BLOB" | git mktree)
+          # CLAUDE.md (the rules for chats) stays too: from the same commit, or main's current one if that has none
+          CLAUDE_BLOB=$(git rev-parse -q --verify "$BASE:CLAUDE.md" 2>/dev/null || git rev-parse -q --verify "origin/main:CLAUDE.md" 2>/dev/null || true)
+          TREE=$( { printf '040000 tree %s\t.github\n100644 blob %s\tlast-run.md\n' "$GITHUB_TREE" "$LOG_BLOB"
+                    [ -z "$CLAUDE_BLOB" ] || printf '100644 blob %s\tCLAUDE.md\n' "$CLAUDE_BLOB"; } | git mktree)
           COMMIT=$(git commit-tree "$TREE" -m "og-test: workflows and last-run.md (cleaned up after $LABEL, run $GITHUB_RUN_NUMBER)")
           # GitHub sometimes answers a push with "Internal Server Error": try again before giving up
           for i in 1 2 3 4 5; do
