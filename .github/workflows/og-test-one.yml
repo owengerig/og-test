@@ -8,7 +8,7 @@
 #               (with KIT_TOKEN; scripts/og-test-source.py rewrites their checkouts), and it never lands in og-test's
 #               git. Set version / Undo version commit to a throwaway branch in the source repository, og-test-build,
 #               made here from the commit being built and deleted by cleanup. Other changes made to the copied
-#               workflows: IOS_PROVISIONING_PROFILE_BASE64 becomes IOS_PROVISIONING_PROFILE_<APP> (og-test holds every
+#               workflows: IOS_/IOS_WATCH_/TVOS_PROVISIONING_PROFILE_BASE64 become ..._PROVISIONING_PROFILE_<APP> (og-test holds every
 #               app's profile), laptop runner labels become GitHub's (og-test is public, so nothing runs on the laptop),
 #               and the steps that would publish the build here (GitHub release, .ipa artifact) are switched off.
 #   2. build    starts that copied "Build iOS" with the chosen Version (it always builds on GitHub's machines and
@@ -188,7 +188,7 @@ jobs:
           APP=$(printf '%s' "${BID##*.}" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9\n' '_')
           # (only in the app's own files: a shared workflow's secrets are the names its caller passes them under)
           for F in "${FROM_SOURCE[@]}"; do
-            sed -i -E "s/secrets\.IOS_PROVISIONING_PROFILE_BASE64/secrets.IOS_PROVISIONING_PROFILE_$APP/g; s/secrets\.IOS_WATCH_PROVISIONING_PROFILE_BASE64/secrets.IOS_WATCH_PROVISIONING_PROFILE_$APP/g" ".github/workflows/$F"
+            sed -i -E "s/secrets\.IOS_PROVISIONING_PROFILE_BASE64/secrets.IOS_PROVISIONING_PROFILE_$APP/g; s/secrets\.IOS_WATCH_PROVISIONING_PROFILE_BASE64/secrets.IOS_WATCH_PROVISIONING_PROFILE_$APP/g; s/secrets\.TVOS_PROVISIONING_PROFILE_BASE64/secrets.TVOS_PROVISIONING_PROFILE_$APP/g" ".github/workflows/$F"
           done
           for F in "${COPY[@]}"; do
             # GitHub's machines only (og-test is public): the laptop's runner labels become GitHub's, and the
