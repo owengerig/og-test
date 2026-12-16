@@ -188,7 +188,7 @@ jobs:
           APP=$(printf '%s' "${BID##*.}" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9\n' '_')
           # (only in the app's own files: a shared workflow's secrets are the names its caller passes them under)
           for F in "${FROM_SOURCE[@]}"; do
-            sed -i -E "s/secrets\.IOS_PROVISIONING_PROFILE_BASE64/secrets.IOS_PROVISIONING_PROFILE_$APP/g; s/secrets\.IOS_WATCH_PROVISIONING_PROFILE_BASE64/secrets.IOS_WATCH_PROVISIONING_PROFILE_$APP/g; s/secrets\.TVOS_PROVISIONING_PROFILE_BASE64/secrets.TVOS_PROVISIONING_PROFILE_$APP/g" ".github/workflows/$F"
+            sed -i -E "s/secrets\.IOS_PROVISIONING_PROFILE_BASE64/secrets.IOS_PROVISIONING_PROFILE_$APP/g; s/secrets\.IOS_WATCH_PROVISIONING_PROFILE_BASE64/secrets.IOS_WATCH_PROVISIONING_PROFILE_$APP/g; s/secrets\.IOS_WIDGET_PROVISIONING_PROFILE_BASE64/secrets.IOS_WIDGET_PROVISIONING_PROFILE_$APP/g; s/secrets\.TVOS_PROVISIONING_PROFILE_BASE64/secrets.TVOS_PROVISIONING_PROFILE_$APP/g" ".github/workflows/$F"
           done
           for F in "${COPY[@]}"; do
             # GitHub's machines only (og-test is public): the laptop's runner labels become GitHub's, and the
