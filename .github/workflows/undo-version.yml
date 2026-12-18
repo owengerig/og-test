@@ -1,0 +1,212 @@
+# GENERATED from src/undo-version.yml by tools/embed.py, with the scripts from scripts/ written into it.
+# Don't edit this file: edit src/undo-version.yml or scripts/, then run  python3 tools/embed.py
+
+# Puts the version and build number back when a build fails before anything was released. Called at the end of
+# every build workflow (and Build all) when a job failed and that run's "Set version" saved new numbers.
+# The rules (no release yet, no other build running, nobody changed the numbers since) are in
+# scripts/undo-version.sh.
+
+name: Undo version
+
+on:
+  workflow_call:
+    inputs:
+      old_version:
+        type: string
+        required: true
+      old_build:
+        type: string
+        required: true
+      new_version:
+        type: string
+        required: true
+      new_build:
+        type: string
+        required: true
+      self_hosted:
+        type: string
+        default: ''
+      linux_runner:
+        type: string
+        default: ''
+    secrets:
+      KIT_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  undo:
+    name: Undo version
+    runs-on: ${{ inputs.self_hosted == 'true' && 'ubuntu-24.04' || inputs.self_hosted == 'false' && 'ubuntu-latest' || inputs.linux_runner || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: owengerig/pintally   # og-test: the private source, read at build time
+          token: ${{ secrets.KIT_TOKEN }}
+          ref: og-test-build
+
+      - name: Set up Node (laptop runner, Node projects only)
+        id: node
+        continue-on-error: true   # tried again below
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Wait before setting up Node again
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != '' && steps.node.outcome == 'failure'
+        run: sleep 30
+
+      - name: Set up Node (laptop runner, Node projects only) (second try)
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != '' && steps.node.outcome == 'failure'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Put the old numbers back
+        env:
+          GH_TOKEN: ${{ secrets.KIT_TOKEN || github.token }}
+          OLD_VERSION: ${{ inputs.old_version }}
+          OLD_BUILD: ${{ inputs.old_build }}
+          NEW_VERSION: ${{ inputs.new_version }}
+          NEW_BUILD: ${{ inputs.new_build }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/og"
+          cat > "$RUNNER_TEMP/og/undo-version.sh" <<'OG_SCRIPT_EOF'   # scripts/undo-version.sh in og-workflows
+          #!/usr/bin/env bash
+          # Puts the version and build number back after a failed build (run by og-workflows' undo-version.yml, and by og-utils'
+          # Build all apps, in the app's checkout).
+          #   OLD_VERSION, OLD_BUILD   what they were before this run's "Set version" job
+          #   NEW_VERSION, NEW_BUILD   what that job saved
+          #   GH_TOKEN                 to look at releases and other runs
+          # Only undoes it when nothing used the new numbers, so a build number a store already has is never reused:
+          #   - no GitHub release exists for v<new version>-build<new build> (every platform makes one as soon as it has a file;
+          #     PinTally and StoryHub's iOS ones are tagged ios-v…)
+          #   - no other build of this app is running or waiting (it may be building those numbers: Build all apps starts an
+          #     app's other platforms after its first one has saved the version)
+          #   - the version files on the branch still hold exactly the new numbers (nobody changed them since)
+          # The undo is a new commit, so history isn't rewritten and nobody's copy of the repo breaks.
+          # (Upload steps run before the release is made in some workflows. If a store took the build and the release still
+          # failed, the next run's "Set version" asks Google Play and App Store Connect for their highest build number and goes
+          # above it, so the reused number is replaced before it's uploaded.)
+          set -euo pipefail
+
+          # retry CMD...: GitHub and the stores sometimes fail a request (HTTP 500, timeouts). Try up to 5 times, waiting 15, 30,
+          # 60 and 120 seconds between tries.
+          retry() {
+            local n=1 wait=15
+            until "$@"; do
+              [ "$n" -ge 5 ] && { echo "::error::Failed 5 times: ${*:1:3}" >&2; return 1; }
+              echo "::warning::Try $n of 5 failed, trying again in ${wait}s: ${*:1:3}" >&2
+              sleep "$wait"; n=$((n + 1)); wait=$((wait * 2))
+            done
+          }
+          : "${OLD_VERSION:?}" "${OLD_BUILD:?}" "${NEW_VERSION:?}" "${NEW_BUILD:?}"
+          BRANCH="og-test-build"
+          REPO="$GITHUB_REPOSITORY"
+          keep() { echo "::notice title=Version kept::Keeping version $NEW_VERSION (build $NEW_BUILD): $1"; exit 0; }
+
+          # every platform's release tag ends in v<version>-build<n> (Unity games: one shared release; PinTally and StoryHub
+          # also make ios-v… / android-v… ones)
+          # if GitHub can't be reached, keep the numbers: undoing them when a release does exist would reuse a build number
+          TAGS=$(retry gh release list -R "$REPO" --limit 100 --json tagName --jq ".[].tagName") ||
+            keep "GitHub's releases couldn't be checked, so it's not certain nothing was published."
+          FOUND=$(printf '%s\n' "$TAGS" | grep -E "(^|-)v${NEW_VERSION//./\\.}-build${NEW_BUILD}\$" | head -n1 || true)
+          if [ -n "$FOUND" ]; then
+            keep "the release $FOUND exists, so these numbers were already built and published."
+          fi
+
+          OTHERS=$(retry gh api "repos/$REPO/actions/runs?per_page=50" --jq \
+            "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and (.status == \"in_progress\" or .status == \"queued\" or .status == \"waiting\" or .status == \"pending\"))] | length") ||
+            keep "the other runs of this repo couldn't be checked, so one may be building these numbers."
+          if [ "${OTHERS:-0}" -gt 0 ]; then
+            keep "$OTHERS other run(s) of this repo are still going and may be building these numbers."
+          fi
+
+          # shellcheck source=version-files.sh
+          source "$(dirname "$0")/version-files.sh"
+          read_version
+          if [ "$CUR_V" != "$NEW_VERSION" ] || [ "$CUR_B" != "$NEW_BUILD" ]; then
+            keep "$BRANCH now holds version $CUR_V (build $CUR_B), not this run's, so it was changed since."
+          fi
+
+          write_version "$OLD_VERSION" "$OLD_BUILD"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Back to version $OLD_VERSION (build $OLD_BUILD): the build of $NEW_VERSION (build $NEW_BUILD) failed [skip ci]"
+          if ! git push -q origin "HEAD:$BRANCH"; then
+            keep "$BRANCH changed while undoing it. Nothing is lost: the next run just uses the following numbers."
+          fi
+          echo "::notice title=Version put back::The build failed before anything was released, so the version is back to $OLD_VERSION (build $OLD_BUILD)."
+          { echo "### Version put back to $OLD_VERSION (build $OLD_BUILD)"; echo "This run's build of $NEW_VERSION (build $NEW_BUILD) failed before anything was released."; } >> "$GITHUB_STEP_SUMMARY"
+          OG_SCRIPT_EOF
+          cat > "$RUNNER_TEMP/og/version-files.sh" <<'OG_SCRIPT_EOF'   # scripts/version-files.sh in og-workflows
+          #!/usr/bin/env bash
+          # Shared by set-version.sh and undo-version.sh (sourced, run from the repo's root).
+          #   read_version          sets KIND (unity | properties | npm), CUR_V and CUR_B from the project's version files
+          #   write_version V B     writes version V and build number B into them
+          # Unity games: ProjectSettings/ProjectSettings.asset (bundleVersion, AndroidBundleVersionCode, buildNumber)
+          # PinTally:    version.properties (VERSION_NAME, VERSION_CODE)
+          # StoryHub:    package.json (version, buildNumber) and package-lock.json
+          # shellcheck disable=SC2034   # KIND, CUR_V and CUR_B are read by the scripts that source this file
+          PS=ProjectSettings/ProjectSettings.asset
+
+          read_version() {
+            if [ -f "$PS" ]; then
+              KIND=unity
+              CUR_V=$(grep -m1 '^  bundleVersion:' "$PS" | awk '{print $2}')
+              local a i
+              a=$(grep -m1 '^  AndroidBundleVersionCode:' "$PS" | awk '{print $2}')
+              i=$(awk '/^  buildNumber:/{f=1;next} f&&/^    iPhone:/{print $2;exit} f&&!/^    /{exit}' "$PS")
+              CUR_B=$(( ${a:-0} > ${i:-0} ? ${a:-0} : ${i:-0} ))
+            elif [ -f version.properties ]; then
+              KIND=properties
+              CUR_V=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+              CUR_B=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+            elif [ -f package.json ]; then
+              KIND=npm
+              # node when it's there; python3 otherwise (the laptop runner has no Node until a job sets it up)
+              if command -v node > /dev/null; then
+                CUR_V=$(node -p "require('./package.json').version")
+                CUR_B=$(node -p "require('./package.json').buildNumber || 0")
+              else
+                CUR_V=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+                CUR_B=$(python3 -c "import json; print(json.load(open('package.json')).get('buildNumber') or 0)")
+              fi
+            else
+              echo "::error::Can't find the version (no ProjectSettings.asset, version.properties or package.json)"; exit 1
+            fi
+          }
+
+          write_version() {
+            local v="$1" b="$2"
+            case "$KIND" in
+              unity)
+                sed -i -E "s/^  bundleVersion: .*/  bundleVersion: $v/; s/^  AndroidBundleVersionCode: .*/  AndroidBundleVersionCode: $b/" "$PS"
+                # every platform's build number (iPhone, tvOS, Standalone, ...) gets the same number
+                awk -v b="$b" '/^  buildNumber:/{f=1;print;next} f&&/^    [A-Za-z]+:/{sub(/:.*/, ": " b);print;next} {f=0;print}' "$PS" > "$PS.tmp"
+                mv "$PS.tmp" "$PS"
+                ;;
+              properties)
+                sed -i -E "s/^VERSION_NAME=.*/VERSION_NAME=$v/; s/^VERSION_CODE=.*/VERSION_CODE=$b/" version.properties
+                ;;
+              npm)
+                V="$v" B="$b" node -e '
+                  const fs = require("fs");
+                  for (const f of ["package.json", "package-lock.json"]) {
+                    if (!fs.existsSync(f)) continue;
+                    const j = JSON.parse(fs.readFileSync(f, "utf8"));
+                    j.version = process.env.V;
+                    if (f === "package.json") j.buildNumber = Number(process.env.B);
+                    else if (j.packages && j.packages[""]) j.packages[""].version = process.env.V;
+                    fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+                  }'
+                ;;
+            esac
+          }
+          OG_SCRIPT_EOF
+          bash "$RUNNER_TEMP/og/undo-version.sh"

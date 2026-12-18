@@ -1,0 +1,207 @@
+# GENERATED from src/store-release.yml by tools/embed.py, with the scripts from scripts/ written into it.
+# Don't edit this file: edit src/store-release.yml or scripts/, then run  python3 tools/embed.py
+
+# Finishes a store release, after every build of the run succeeded and was uploaded (TestFlight, Google Play
+# internal testing, Partner Center draft): tags the commit that was built as v<version> and moves the app to the next
+# patch version. Called by the build workflows when "Store release" is ticked. The work is in
+# scripts/store-release.sh (and version-files.sh). Nothing is submitted for store review: that stays a manual step.
+
+name: Store release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version that was built (Set version's new_version)
+        type: string
+        required: true
+      sha:
+        description: The commit that was built (Set version's sha)
+        type: string
+        required: true
+      self_hosted:
+        description: "'true' = the laptop runner, 'false' = GitHub's machines, empty = linux_runner"
+        type: string
+        default: ''
+      linux_runner:
+        description: The app's LINUX_RUNNER variable (used when self_hosted is empty)
+        type: string
+        default: ''
+    secrets:
+      KIT_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Tag v${{ inputs.version }}, then next patch
+    runs-on: ${{ inputs.self_hosted == 'true' && 'ubuntu-24.04' || inputs.self_hosted == 'false' && 'ubuntu-latest' || inputs.linux_runner || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: owengerig/pintally   # og-test: the private source, read at build time
+          token: ${{ secrets.KIT_TOKEN }}
+          ref: og-test-build
+          fetch-depth: 0
+
+      # StoryHub's version is in package.json, written with Node: preinstalled on GitHub's machines, not on the laptop
+      - name: Set up Node (laptop runner, Node projects only)
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The caller only starts this job when no platform failed, but a platform whose job was cancelled before it
+      # started (e.g. GitHub never found a Mac) can still report success through its reusable workflow: so check
+      # every job of this run here, and stop when any of them didn't finish.
+      - name: Check every build of this run finished
+        env:
+          GH_TOKEN: ${{ secrets.KIT_TOKEN || github.token }}
+          RUN: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          bad=$(gh api --paginate "repos/$REPO/actions/runs/$RUN/jobs?filter=latest&per_page=100" \
+                --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .name')
+          if [ -n "$bad" ]; then
+            echo "::error title=Not every build finished::No store release: these jobs didn't finish: $(echo "$bad" | paste -sd ';' -). Re-run the failed jobs; the store release runs again after them."
+            exit 1
+          fi
+          echo "Every build of this run finished."
+
+      - name: Tag the build and move to the next patch
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+          BRANCH: og-test-build
+        run: |
+          mkdir -p "$RUNNER_TEMP/og"
+          cat > "$RUNNER_TEMP/og/store-release.sh" <<'OG_SCRIPT_EOF'   # scripts/store-release.sh in og-workflows
+          #!/usr/bin/env bash
+          # Finishes a store release (run by og-workflows' store-release.yml, in the app's checkout, after every build of the run
+          # succeeded and was uploaded):
+          #   1. tags the commit that was built as v<VERSION> (e.g. v1.0.0): the build you submit to the stores. Plain version
+          #      tags are never deleted by the cleanup, so that exact build can always be rebuilt from the tag.
+          #   2. moves the app to the next patch version on its branch (1.0.0 -> 1.0.1, build number unchanged), so every
+          #      test build after a store release already carries the upcoming version.
+          #   VERSION  the version that was just built        SHA     the commit that was built
+          #   BRANCH   the branch the build ran on (default main)
+          set -euo pipefail
+          : "${VERSION:?}" "${SHA:?}"
+          BRANCH="${BRANCH:-main}"
+          TAG="v$VERSION"
+          # shellcheck source=version-files.sh
+          source "$(dirname "$0")/version-files.sh"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # 1. the tag
+          git fetch -q origin "refs/tags/$TAG:refs/tags/$TAG" 2>/dev/null || true
+          if existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
+            if [ "$existing" != "$SHA" ]; then
+              echo "::error title=Version already released::$TAG already marks another build ($(git rev-parse --short "$existing")). Each store release needs a new version: the app should already be on the next one; check its version and build again."
+              exit 1
+            fi
+            echo "$TAG already marks this build."
+          else
+            git tag "$TAG" "$SHA"
+            git push -q origin "refs/tags/$TAG"
+            echo "Tagged $(git rev-parse --short "$SHA") as $TAG."
+          fi
+
+          # 2. the next patch version (tries again if the branch moved while saving)
+          NEXT=""
+          for try in 1 2 3; do
+            git fetch -q origin "$BRANCH"
+            git checkout -q -B "$BRANCH" "origin/$BRANCH"
+            read_version
+            if [ "$CUR_V" != "$VERSION" ]; then
+              echo "::notice title=Version already moved on::$BRANCH is already on version $CUR_V: not changed."
+              break
+            fi
+            if ! [[ "$CUR_V" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then echo "::error::Version \"$CUR_V\" isn't three numbers"; exit 1; fi
+            NEXT="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+            write_version "$NEXT" "$CUR_B"
+            git add -A
+            git commit -q -m "Next version $NEXT (after the $VERSION store release) [skip ci]"
+            if git push -q origin "HEAD:$BRANCH"; then break; fi
+            [ "$try" = 3 ] && { echo "::error::Couldn't save version $NEXT on $BRANCH (it kept changing). Tag $TAG is made; raise the version to the next patch by hand."; exit 1; }
+            NEXT=""
+            echo "$BRANCH changed meanwhile: trying again in 10s"; sleep 10
+          done
+
+          {
+            echo "### Store release $TAG"
+            echo "Tagged $(git rev-parse --short "$SHA") as \`$TAG\`: submit this build in App Store Connect / Play Console / Partner Center."
+            [ -n "$NEXT" ] && echo "The app is now on version $NEXT for the next test builds."
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          OG_SCRIPT_EOF
+          cat > "$RUNNER_TEMP/og/version-files.sh" <<'OG_SCRIPT_EOF'   # scripts/version-files.sh in og-workflows
+          #!/usr/bin/env bash
+          # Shared by set-version.sh and undo-version.sh (sourced, run from the repo's root).
+          #   read_version          sets KIND (unity | properties | npm), CUR_V and CUR_B from the project's version files
+          #   write_version V B     writes version V and build number B into them
+          # Unity games: ProjectSettings/ProjectSettings.asset (bundleVersion, AndroidBundleVersionCode, buildNumber)
+          # PinTally:    version.properties (VERSION_NAME, VERSION_CODE)
+          # StoryHub:    package.json (version, buildNumber) and package-lock.json
+          # shellcheck disable=SC2034   # KIND, CUR_V and CUR_B are read by the scripts that source this file
+          PS=ProjectSettings/ProjectSettings.asset
+
+          read_version() {
+            if [ -f "$PS" ]; then
+              KIND=unity
+              CUR_V=$(grep -m1 '^  bundleVersion:' "$PS" | awk '{print $2}')
+              local a i
+              a=$(grep -m1 '^  AndroidBundleVersionCode:' "$PS" | awk '{print $2}')
+              i=$(awk '/^  buildNumber:/{f=1;next} f&&/^    iPhone:/{print $2;exit} f&&!/^    /{exit}' "$PS")
+              CUR_B=$(( ${a:-0} > ${i:-0} ? ${a:-0} : ${i:-0} ))
+            elif [ -f version.properties ]; then
+              KIND=properties
+              CUR_V=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+              CUR_B=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+            elif [ -f package.json ]; then
+              KIND=npm
+              # node when it's there; python3 otherwise (the laptop runner has no Node until a job sets it up)
+              if command -v node > /dev/null; then
+                CUR_V=$(node -p "require('./package.json').version")
+                CUR_B=$(node -p "require('./package.json').buildNumber || 0")
+              else
+                CUR_V=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+                CUR_B=$(python3 -c "import json; print(json.load(open('package.json')).get('buildNumber') or 0)")
+              fi
+            else
+              echo "::error::Can't find the version (no ProjectSettings.asset, version.properties or package.json)"; exit 1
+            fi
+          }
+
+          write_version() {
+            local v="$1" b="$2"
+            case "$KIND" in
+              unity)
+                sed -i -E "s/^  bundleVersion: .*/  bundleVersion: $v/; s/^  AndroidBundleVersionCode: .*/  AndroidBundleVersionCode: $b/" "$PS"
+                # every platform's build number (iPhone, tvOS, Standalone, ...) gets the same number
+                awk -v b="$b" '/^  buildNumber:/{f=1;print;next} f&&/^    [A-Za-z]+:/{sub(/:.*/, ": " b);print;next} {f=0;print}' "$PS" > "$PS.tmp"
+                mv "$PS.tmp" "$PS"
+                ;;
+              properties)
+                sed -i -E "s/^VERSION_NAME=.*/VERSION_NAME=$v/; s/^VERSION_CODE=.*/VERSION_CODE=$b/" version.properties
+                ;;
+              npm)
+                V="$v" B="$b" node -e '
+                  const fs = require("fs");
+                  for (const f of ["package.json", "package-lock.json"]) {
+                    if (!fs.existsSync(f)) continue;
+                    const j = JSON.parse(fs.readFileSync(f, "utf8"));
+                    j.version = process.env.V;
+                    if (f === "package.json") j.buildNumber = Number(process.env.B);
+                    else if (j.packages && j.packages[""]) j.packages[""].version = process.env.V;
+                    fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+                  }'
+                ;;
+            esac
+          }
+          OG_SCRIPT_EOF
+          bash "$RUNNER_TEMP/og/store-release.sh"

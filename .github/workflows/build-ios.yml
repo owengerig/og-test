@@ -1,0 +1,333 @@
+# Builds the iPhone app with its Apple Watch app on a macOS runner.
+#
+# Two kinds of build:
+#   - No signing secrets: a Simulator build (unsigned), to check that both apps compile.
+#   - With signing secrets: a signed App Store .ipa (iPhone app with the Watch app inside), uploaded
+#     straight to TestFlight.
+#
+# Secrets (set by push-github-secrets.ps1 from the vault):
+#   IOS_CERTIFICATE_P12_BASE64, IOS_CERTIFICATE_PASSWORD   Apple Distribution certificate + private key (.p12)
+#   IOS_PROVISIONING_PROFILE_BASE64                        App Store profile for com.ogsoftware.pintally
+#   IOS_WATCH_PROVISIONING_PROFILE_BASE64                  App Store profile for com.ogsoftware.pintally.watchkitapp
+#   IOS_WIDGET_PROVISIONING_PROFILE_BASE64                 App Store profile for com.ogsoftware.pintally.watchkitapp.widgets
+#                                                          (the watch-face complication; optional: without it the
+#                                                          signed build leaves the complication out)
+#   FIREBASE_GOOGLE_SERVICE_INFO_PLIST                     GoogleService-Info.plist (Firebase project "pintally"):
+#                                                          turns on Play together (group rounds); optional
+#   IOS_TEAM_ID                                            Apple Developer Team ID
+#   APP_STORE_CONNECT_KEY_P8 / _KEY_ID / _ISSUER_ID         App Store Connect API key, for the TestFlight upload
+#
+# Signed builds are published as an ios-v… pre-release.
+
+name: Build iOS
+
+# manual only: Actions tab → "Build iOS" → Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      store_release:
+        description: "Store release: tag this version and move to the next patch after every build succeeds"
+        type: boolean
+        default: false
+
+  # also run by build-all.yml (every platform from one click)
+  workflow_call:
+    inputs:
+      increment:   # build-all.yml sets the version once, then builds each platform with 'skip' (and does the store release)
+        type: string
+        default: skip
+
+permissions:
+  contents: write   # to create the release
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+jobs:
+  version:
+    name: Set version
+    uses: ./.github/workflows/set-version.yml
+    with:
+      increment: ${{ inputs.increment || 'build' }}
+      self_hosted: ${{ 'false' }}   # iOS always builds on GitHub's machines
+      bundle_id: com.ogsoftware.pintally   # Set version checks App Store Connect's build numbers with it
+    secrets:   # passed on by name (secrets: inherit is only documented for organizations)
+      KIT_TOKEN: ${{ secrets.KIT_TOKEN }}
+      PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+      APP_STORE_CONNECT_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+      APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+
+  buildForIOS:
+    name: Build iOS + watchOS
+    needs: version
+    env:
+      BUILD_SHA: ${{ needs.version.outputs.sha }}
+    runs-on: xcode-27   # GitHub's Xcode 27 image (macOS 27). From April 2027 App Store Connect only accepts builds made with Xcode 27 (iOS 27 SDK) or later
+    steps:
+      - name: Select Xcode 27
+        run: |
+          # newest released Xcode 27 on the image (skips betas)
+          XCODE=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE"; fi
+          xcodebuild -version
+          xcodebuild -version | head -1 | grep -qE 'Xcode (2[7-9]|[3-9][0-9])' || { echo "::error::Xcode 27 or later is required (App Store Connect requires the iOS 27 SDK from April 2027)"; exit 1; }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: owengerig/pintally   # og-test: the private source, read at build time
+          token: ${{ secrets.KIT_TOKEN }}
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          CODE=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "tag=ios-v$VERSION-build$CODE" >> "$GITHUB_OUTPUT"
+          echo "Version $VERSION, build $CODE"
+
+      - name: Signing secrets present?
+        id: signing
+        env:
+          P12: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          APP_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE_PINTALLY }}
+          WATCH_PROFILE: ${{ secrets.IOS_WATCH_PROVISIONING_PROFILE_PINTALLY }}
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+        run: |
+          if [ -n "$P12" ] && [ -n "$APP_PROFILE" ] && [ -n "$WATCH_PROFILE" ] && [ -n "$TEAM" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"; echo "Signing secrets found: building a signed App Store .ipa."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Unsigned build::Signing secrets missing (certificate, both profiles, team ID): building for the Simulator."
+          fi
+
+      # ── signed: install the certificate and both provisioning profiles ──
+      - name: Install signing certificate and profiles
+        id: install
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          P12: ${{ secrets.IOS_CERTIFICATE_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          APP_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE_PINTALLY }}
+          WATCH_PROFILE: ${{ secrets.IOS_WATCH_PROVISIONING_PROFILE_PINTALLY }}
+          WIDGET_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE_PINTALLY }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KC_PASS=$(uuidgen)
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          echo "keychain=$KEYCHAIN" >> "$GITHUB_OUTPUT"
+
+          install_profile() {   # $1 = base64 profile, $2 = output name prefix
+            local f="$RUNNER_TEMP/$2.mobileprovision"
+            printf '%s' "$1" | base64 --decode > "$f"
+            security cms -D -i "$f" > "$RUNNER_TEMP/$2.plist"
+            local uuid name
+            uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/$2.plist")
+            name=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/$2.plist")
+            for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+              mkdir -p "$d"; cp "$f" "$d/$uuid.mobileprovision"
+            done
+            echo "$2_name=$name" >> "$GITHUB_OUTPUT"
+            echo "$2: $name ($uuid)"
+          }
+          install_profile "$APP_PROFILE" app
+          install_profile "$WATCH_PROFILE" watch
+          if [ -n "$WIDGET_PROFILE" ]; then
+            install_profile "$WIDGET_PROFILE" widget
+          else
+            echo "::warning title=No watch complication::IOS_WIDGET_PROVISIONING_PROFILE_BASE64 is not set, so this build leaves out the Apple Watch complication. See README, \"Apple Watch complication\"."
+          fi
+
+      # Firebase config for Play together (optional): without it the app builds with group rounds switched off.
+      - name: Write Firebase config
+        env:
+          GOOGLE_SERVICE_INFO_PLIST: ${{ secrets.FIREBASE_GOOGLE_SERVICE_INFO_PLIST }}
+        run: |
+          if [ -n "$GOOGLE_SERVICE_INFO_PLIST" ]; then
+            printf '%s' "$GOOGLE_SERVICE_INFO_PLIST" > ios/PinTally/GoogleService-Info.plist
+            echo "GoogleService-Info.plist written: Play together on."
+          else
+            echo "::warning::FIREBASE_GOOGLE_SERVICE_INFO_PLIST secret not set: built without Play together (group rounds)."
+          fi
+
+      - name: Generate Xcode project
+        working-directory: ios
+        env:
+          PINTALLY_TEAM_ID: ${{ steps.signing.outputs.signed == 'true' && secrets.IOS_TEAM_ID || '' }}
+          PINTALLY_SIGN_STYLE: ${{ steps.signing.outputs.signed == 'true' && 'Manual' || 'Automatic' }}
+          PINTALLY_APP_PROFILE: ${{ steps.install.outputs.app_name }}
+          PINTALLY_WATCH_PROFILE: ${{ steps.install.outputs.watch_name }}
+          PINTALLY_WIDGET_PROFILE: ${{ steps.install.outputs.widget_name }}
+        run: |
+          brew install xcodegen
+          ./generate.sh
+
+      # ── unsigned: Simulator build ──
+      - name: Build for the Simulator
+        if: steps.signing.outputs.signed != 'true'
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild build \
+            -project PinTally.xcodeproj \
+            -scheme PinTally \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO
+          APP=$(find build/Build/Products -maxdepth 2 -name 'PinTally.app' -path '*iphonesimulator*' | head -n1)
+          [ -n "$APP" ] || { echo "::error::No PinTally.app was produced"; exit 1; }
+          ls "$APP/Watch" || echo "::warning::No Watch folder inside the app"
+          mkdir -p ../out
+          ditto -c -k --keepParent "$APP" "../out/PinTally-${{ steps.version.outputs.tag }}-simulator.zip"
+
+      # ── signed: archive and export an App Store .ipa ──
+      - name: Archive and export .ipa
+        if: steps.signing.outputs.signed == 'true'
+        working-directory: ios
+        env:
+          TEAM: ${{ secrets.IOS_TEAM_ID }}
+          APP_PROFILE_NAME: ${{ steps.install.outputs.app_name }}
+          WATCH_PROFILE_NAME: ${{ steps.install.outputs.watch_name }}
+          WIDGET_PROFILE_NAME: ${{ steps.install.outputs.widget_name }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          # DEVELOPMENT_TEAM and CODE_SIGN_STYLE on the command line reach every target, including the Swift packages
+          # Firebase brings in (gRPC, abseil, leveldb, ...). The command-line CODE_SIGN_IDENTITY applies to them too, so
+          # without the team they fail with "Signing for ... requires a development team", and without Manual they
+          # fail with "... is automatically signed for development, but a conflicting code signing identity Apple
+          # Distribution has been manually specified". PinTally's own targets are Manual already (generate.sh).
+          xcodebuild archive \
+            -project PinTally.xcodeproj \
+            -scheme PinTally \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/PinTally.xcarchive \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CODE_SIGN_IDENTITY="Apple Distribution" \
+            DEVELOPMENT_TEAM="$TEAM" \
+            CODE_SIGN_STYLE=Manual \
+            OTHER_CODE_SIGN_FLAGS="--keychain ${{ steps.install.outputs.keychain }}"
+          WIDGET_ENTRY=""
+          if [ -n "$WIDGET_PROFILE_NAME" ]; then
+            WIDGET_ENTRY="<key>com.ogsoftware.pintally.watchkitapp.widgets</key><string>$WIDGET_PROFILE_NAME</string>"
+          fi
+          cat > build/ExportOptions.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$TEAM</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key><dict>
+              <key>com.ogsoftware.pintally</key><string>$APP_PROFILE_NAME</string>
+              <key>com.ogsoftware.pintally.watchkitapp</key><string>$WATCH_PROFILE_NAME</string>
+              $WIDGET_ENTRY
+            </dict>
+            <key>uploadSymbols</key><true/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath build/PinTally.xcarchive -exportOptionsPlist build/ExportOptions.plist -exportPath build/export
+          IPA=$(find build/export -name '*.ipa' | head -n1)
+          [ -n "$IPA" ] || { echo "::error::No .ipa was produced"; exit 1; }
+          mkdir -p ../out
+          cp "$IPA" "../out/PinTally-$TAG.ipa"
+
+      - name: Upload to TestFlight
+        if: steps.signing.outputs.signed == 'true'   # every signed build goes to TestFlight
+        env:
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+        run: |
+          [ -n "$KEY_ID" ] && [ -n "$ISSUER" ] && [ -n "$KEY_P8" ] || { echo "::error::App Store Connect API key secrets are missing (run push-github-secrets.ps1 with AuthKey_*.p8 in the vault)"; exit 1; }
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          printf '%s\n' "$KEY_P8" > "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+          retry() { local n=1 w=15; until "$@"; do [ $n -ge 5 ] && return 1; echo "::warning::Try $n of 5 failed, trying again in ${w}s: ${*:1:3}" >&2; sleep $w; n=$((n+1)); w=$((w*2)); done; }   # up to 5 tries: GitHub and the stores sometimes fail a request
+          retry xcrun altool --upload-app -f "$(ls out/*.ipa | head -n1)" -t ios --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+
+      - name: Remove signing keychain
+        if: always() && steps.install.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.install.outputs.keychain }}" || true
+
+      - name: Upload build artifact
+        if: ${{ false }}   # og-test: nothing is published in public og-test
+        uses: actions/upload-artifact@v4
+        with:
+          name: PinTally-iOS-${{ steps.version.outputs.tag }}
+          path: out/*
+          retention-days: 1   # the files are on the release; this copy only has to last the run (Actions storage is limited)
+
+      - name: Publish GitHub Release
+        if: ${{ false }}   # og-test: nothing is published in public og-test
+        env:
+          GH_TOKEN: ${{ secrets.KIT_TOKEN || github.token }}   # KIT_TOKEN: tagging a commit that changed workflow files needs its Workflows permission
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          IPA=$(ls out/*.ipa | head -n1)
+          NOTES="PinTally v${{ steps.version.outputs.version }} (build ${{ steps.version.outputs.code }}) for iPhone and Apple Watch.
+          Built from ${BUILD_SHA::7} by run #${{ github.run_number }}.
+
+          Signed App Store .ipa: upload it to App Store Connect (TestFlight) with Transporter, or tick 'Upload to TestFlight' when running the workflow."
+          retry() { local n=1 w=15; until "$@"; do [ $n -ge 5 ] && return 1; echo "::warning::Try $n of 5 failed, trying again in ${w}s: ${*:1:3}" >&2; sleep $w; n=$((n+1)); w=$((w*2)); done; }   # up to 5 tries: GitHub and the stores sometimes fail a request
+          # each try looks again first: a create GitHub answered with an error may still have worked
+          publish() {
+            if gh release view "$TAG" > /dev/null 2>&1; then
+              gh release upload "$TAG" "$IPA" --clobber || return 1
+              gh release edit "$TAG" --notes "$NOTES" || return 1
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/$TAG" -f sha="$BUILD_SHA" -F force=true > /dev/null || return 1
+            else
+              gh release create "$TAG" "$IPA" --title "PinTally v${{ steps.version.outputs.version }} (build ${{ steps.version.outputs.code }}) for iOS" --notes "$NOTES" --target "$BUILD_SHA" --prerelease || return 1
+            fi
+          }
+          retry publish
+
+  # A job failed after "Set version" saved new numbers: put them back if nothing was released (og-workflows' undo-version.yml)
+  undo:
+    name: Undo version
+    needs: [version, buildForIOS]
+    if: ${{ failure() && needs.version.outputs.changed == 'true' }}
+    uses: ./.github/workflows/undo-version.yml
+    with:
+      old_version: ${{ needs.version.outputs.old_version }}
+      old_build: ${{ needs.version.outputs.old_build }}
+      new_version: ${{ needs.version.outputs.new_version }}
+      new_build: ${{ needs.version.outputs.new_build }}
+      self_hosted: ${{ 'false' }}   # iOS always builds on GitHub's machines
+    secrets:   # passed on by name (secrets: inherit is only documented for organizations)
+      KIT_TOKEN: ${{ secrets.KIT_TOKEN }}
+
+  # "Store release" ticked and every platform that ran succeeded: tag the version that was built (v1.2.3) and move
+  # to the next patch (og-workflows' store-release.yml). Submitting for review stays a manual step.
+  store:
+    name: Store release
+    needs: [version, buildForIOS]
+    if: ${{ inputs.store_release == true && inputs.increment != 'skip' && !cancelled() && needs.version.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    uses: ./.github/workflows/store-release.yml
+    with:
+      version: ${{ needs.version.outputs.new_version }}
+      sha: ${{ needs.version.outputs.sha }}
+      self_hosted: ${{ 'false' }}
+      linux_runner: ''
+    secrets:   # passed on by name (secrets: inherit is only documented for organizations)
+      KIT_TOKEN: ${{ secrets.KIT_TOKEN }}

@@ -1,0 +1,396 @@
+# GENERATED from src/set-version.yml by tools/embed.py, with the scripts from scripts/ written into it.
+# Don't edit this file: edit src/set-version.yml or scripts/, then run  python3 tools/embed.py
+
+# Sets the version and build number before a build. Called by every build workflow (and once by Build all); the
+# builds then check out the commit it returns. The work is in scripts/set-version.sh (and version-files.sh).
+#
+# increment: build (the default: build number +1, version unchanged) or skip (Build all sets the numbers once, then
+# sends skip to each platform). The version only changes when a store release is built (store-release.yml).
+# use_latest_kit: Unity games pin the newest commit of the kit branch they follow in Packages/packages-lock.json.
+# Outputs old_* and new_* so a failed build can put the numbers back (undo-version.yml).
+
+name: Set version
+
+on:
+  workflow_call:
+    inputs:
+      new_version:
+        description: "Optional: a new version for this build, e.g. 1.0.0 (higher than the current one). Empty = keep it"
+        type: string
+        default: ''
+      increment:
+        description: build (build number +1) or skip
+        type: string
+        default: build
+      use_latest_kit:
+        description: "'true' = Unity games build with the newest commit of their kit branch (e.g. #v1)"
+        type: string
+        default: 'true'
+
+      self_hosted:
+        description: "'true' = the laptop runner, 'false' = GitHub's machines, empty = linux_runner"
+        type: string
+        default: ''
+      linux_runner:
+        description: The app's LINUX_RUNNER variable (used when self_hosted is empty)
+        type: string
+        default: ''
+      package_name:
+        description: Android package, to skip build numbers Google Play already has (empty = read from build-android.yml)
+        type: string
+        default: ''
+      bundle_id:
+        description: iOS bundle ID, to skip build numbers App Store Connect already has (empty = read from build-ios.yml)
+        type: string
+        default: ''
+    secrets:
+      KIT_TOKEN:
+        required: false
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: false
+      APP_STORE_CONNECT_KEY_P8:
+        required: false
+      APP_STORE_CONNECT_KEY_ID:
+        required: false
+      APP_STORE_CONNECT_ISSUER_ID:
+        required: false
+    outputs:
+      sha:
+        description: The commit to build
+        value: ${{ jobs.set.outputs.sha }}
+      changed:
+        description: "'true' when this run saved new numbers"
+        value: ${{ jobs.set.outputs.changed }}
+      old_version:
+        value: ${{ jobs.set.outputs.old_version }}
+      old_build:
+        value: ${{ jobs.set.outputs.old_build }}
+      new_version:
+        value: ${{ jobs.set.outputs.new_version }}
+      new_build:
+        value: ${{ jobs.set.outputs.new_build }}
+
+permissions:
+  contents: write
+
+jobs:
+  set:
+    name: Set version
+    runs-on: ${{ inputs.self_hosted == 'true' && 'ubuntu-24.04' || inputs.self_hosted == 'false' && 'ubuntu-latest' || inputs.linux_runner || 'ubuntu-latest' }}
+    outputs:
+      sha: ${{ steps.set.outputs.sha }}
+      changed: ${{ steps.set.outputs.changed }}
+      old_version: ${{ steps.set.outputs.old_version }}
+      old_build: ${{ steps.set.outputs.old_build }}
+      new_version: ${{ steps.set.outputs.new_version }}
+      new_build: ${{ steps.set.outputs.new_build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          repository: owengerig/pintally   # og-test: the private source, read at build time
+          token: ${{ secrets.KIT_TOKEN }}
+          ref: og-test-build
+
+      # StoryHub's version is in package.json, read with Node: preinstalled on GitHub's machines, not on the laptop runner
+      - name: Set up Node (laptop runner, Node projects only)
+        id: node
+        continue-on-error: true   # tried again below
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Wait before setting up Node again
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != '' && steps.node.outcome == 'failure'
+        run: sleep 30
+
+      - name: Set up Node (laptop runner, Node projects only) (second try)
+        if: runner.environment == 'self-hosted' && hashFiles('package.json') != '' && steps.node.outcome == 'failure'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set version and build number
+        id: set
+        env:
+          INCREMENT: ${{ inputs.increment }}
+          NEW_VERSION: ${{ inputs.new_version }}
+          USE_LATEST_KIT: ${{ inputs.use_latest_kit }}
+          KIT_TOKEN: ${{ secrets.KIT_TOKEN }}   # reads the kit's branch (private repo)
+          PACKAGE_NAME: ${{ inputs.package_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          PLAY_KEY: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}   # to skip build numbers Google Play already has
+          ASC_KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}   # ...and ones App Store Connect already has
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/og"
+          cat > "$RUNNER_TEMP/og/set-version.sh" <<'OG_SCRIPT_EOF'   # scripts/set-version.sh in og-workflows
+          #!/usr/bin/env bash
+          # Sets the app's version and build number before a build (run by og-workflows' set-version.yml, in the app's checkout).
+          #   NEW_VERSION optional: a new version for this build (e.g. 1.0.0 for a first full release). Must be higher than the
+          #               current one. Empty (the default): the version stays as it is.
+          #   INCREMENT   build (the default): the version stays, the build number goes up by one
+          #               skip: nothing changes (Build all sets the numbers once, then sends skip to each platform)
+          #               The version itself only changes when a store release is built: store-release.sh tags it and moves
+          #               the app to the next patch afterwards. (The old patch / minor / major choices were removed.)
+          #   USE_LATEST_KIT   true (the default): Unity games pin the newest commit of the kit branch they follow (e.g. #v1)
+          #               in Packages/packages-lock.json, so the build uses it and the commit records exactly which kit it was
+          #   KIT_TOKEN   reads the kit's branch for that (the kit repo is private)
+          #   PLAY_KEY    the Play service account JSON: if Google Play already has this build number, a higher one is used
+          #   ASC_*       the App Store Connect API key: the same check for TestFlight
+          #   PACKAGE_NAME, BUNDLE_ID   the app's Android package and iOS bundle ID for those checks (when empty: read from the
+          #               app's own .github/workflows/build-android.yml / build-ios.yml)
+          # Works out where the version lives:
+          #   Unity games: ProjectSettings/ProjectSettings.asset (bundleVersion, AndroidBundleVersionCode, buildNumber)
+          #   PinTally:    version.properties (VERSION_NAME, VERSION_CODE)
+          #   StoryHub:    package.json (version, buildNumber) and package-lock.json
+          # Commits the change to the branch the workflow runs on. If someone else changed that branch in the meantime (another
+          # build of this app saving its own version), it stops with an error instead of guessing.
+          # Outputs (to $GITHUB_OUTPUT): sha (the commit to build), changed (true when this run saved a new version),
+          # old_version, old_build, new_version, new_build (used to undo the change if the build fails).
+          set -euo pipefail
+
+          INCREMENT="$(echo "${INCREMENT:-build}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"   # "build only" -> "buildonly"
+          BRANCH="og-test-build"
+          # where the version lives, and write_version (shared with undo-version.sh)
+          # shellcheck source=version-files.sh
+          source "$(dirname "$0")/version-files.sh"
+          read_version
+
+          if ! [[ "$CUR_V" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "::error::The current version \"$CUR_V\" isn't three numbers like 0.4.0: fix it in the project first"; exit 1
+          fi
+          # (the version itself only changes in store-release.sh)
+
+          case "$INCREMENT" in
+            build|buildonly) V="$CUR_V"; B=$((CUR_B + 1)) ;;
+            skip)            V="$CUR_V"; B="$CUR_B" ;;
+            patch|minor|major)
+              echo "::error title=Version Bump was removed::This app's workflow still sends \"$INCREMENT\". Update its build workflows: the Version Bump drop-down is now the \"Store release\" checkbox (see docs/RELEASING.md in project-default-unity)."; exit 1 ;;
+            *) echo "::error::Unknown increment \"$INCREMENT\" (use build or skip)"; exit 1 ;;
+          esac
+
+          # A version chosen on the build form (e.g. 1.0.0): only ever upwards, so store numbers never go back
+          NEW_VERSION="$(echo "${NEW_VERSION:-}" | tr -d '[:space:]')"; NEW_VERSION="${NEW_VERSION#v}"
+          if [ -n "$NEW_VERSION" ]; then
+            if ! [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version \"$NEW_VERSION\" isn't three numbers like 1.0.0"; exit 1
+            fi
+            if [ "$NEW_VERSION" = "$CUR_V" ]; then
+              echo "Version $NEW_VERSION is already the current version."
+            elif [ "$(printf '%s\n%s\n' "$CUR_V" "$NEW_VERSION" | sort -V | tail -1)" != "$NEW_VERSION" ]; then
+              echo "::error::Version $NEW_VERSION is lower than the current $CUR_V: versions only go up"; exit 1
+            else
+              echo "::notice title=New version::$CUR_V -> $NEW_VERSION (chosen on the build form)"
+              V="$NEW_VERSION"
+            fi
+          fi
+
+          # Google Play rejects a build number it has seen before ("Version code N has already been used"), and the build
+          # is only uploaded after a long build. So ask Play first for the highest build number it has for this app, and use
+          # a higher one if needed. Needs the PLAY_SERVICE_ACCOUNT_JSON secret; without it (or if Play can't be reached) the
+          # build number is left as it is.
+          play_highest_code() {
+            local pkg key email now hdr clm sig jwt access edit api codes
+            # the app's package name: given by the workflow (Unity games), or read from the app's own Build Android (PinTally,
+            # StoryHub)
+            pkg=${PACKAGE_NAME:-$(grep -h -m1 -oE 'packageName: *[A-Za-z0-9_.]+' .github/workflows/build-android.yml 2>/dev/null | awk '{print $2}')}
+            [ -n "${PLAY_KEY:-}" ] && [ -n "$pkg" ] || return 1
+            b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            email=$(jq -r .client_email <<< "$PLAY_KEY")
+            key=$(mktemp); jq -r .private_key <<< "$PLAY_KEY" > "$key"
+            now=$(date +%s)
+            hdr=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+            clm=$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/androidpublisher","aud":"https://oauth2.googleapis.com/token","iat":%d,"exp":%d}' "$email" "$now" $((now + 600)) | b64url)
+            sig=$(printf '%s.%s' "$hdr" "$clm" | openssl dgst -sha256 -sign "$key" | b64url)
+            rm -f "$key"
+            jwt="$hdr.$clm.$sig"
+            access=$(curl -sf --retry 4 --retry-delay 10 --retry-all-errors https://oauth2.googleapis.com/token -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer -d assertion="$jwt" | jq -r .access_token) || return 1
+            api="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$pkg/edits"
+            edit=$(curl -sf --retry 4 --retry-delay 10 --retry-all-errors -X POST -H "Authorization: Bearer $access" "$api" | jq -r .id) || return 1
+            # every bundle and APK ever uploaded counts, released or not
+            codes=$( { curl -sf --retry 4 --retry-delay 10 --retry-all-errors -H "Authorization: Bearer $access" "$api/$edit/bundles" | jq -r '.bundles[]?.versionCode';
+                       curl -sf --retry 4 --retry-delay 10 --retry-all-errors -H "Authorization: Bearer $access" "$api/$edit/apks" | jq -r '.apks[]?.versionCode'; } 2>/dev/null )
+            curl -sf --retry 4 --retry-delay 10 --retry-all-errors -X DELETE -H "Authorization: Bearer $access" "$api/$edit" > /dev/null || true   # the edit was only for reading
+            echo "$codes" | grep -E '^[0-9]+$' | sort -n | tail -1
+          }
+          if PLAY_MAX=$(play_highest_code) && [ -n "$PLAY_MAX" ]; then
+            if [ "$B" -le "$PLAY_MAX" ]; then
+              echo "::notice title=Build number raised::Google Play already has build $PLAY_MAX, so this build is $((PLAY_MAX + 1)) instead of $B."
+              B=$((PLAY_MAX + 1))
+            else
+              echo "Google Play's highest build is $PLAY_MAX: build $B is new."
+            fi
+          else
+            echo "Couldn't check Google Play's build numbers (no PLAY_SERVICE_ACCOUNT_JSON secret, or Play unreachable): keeping build $B."
+          fi
+
+          # The same for TestFlight: App Store Connect rejects a build number it already has ("The bundle version must be
+          # higher than the previously uploaded version"). Needs the APP_STORE_CONNECT_KEY_P8 / _KEY_ID / _ISSUER_ID secrets.
+          asc_highest_build() {
+            local bid key now hdr clm sig jwt app
+            bid=${BUNDLE_ID:-$(grep -h -m1 -oE 'BUNDLE_ID: *[A-Za-z0-9_.-]+' .github/workflows/build-ios.yml 2>/dev/null | awk '{print $2}')}
+            [ -n "${ASC_KEY_P8:-}" ] && [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER:-}" ] && [ -n "$bid" ] || return 1
+            b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            key=$(mktemp); printf '%s\n' "$ASC_KEY_P8" > "$key"
+            now=$(date +%s)
+            hdr=$(printf '{"alg":"ES256","kid":"%s","typ":"JWT"}' "$ASC_KEY_ID" | b64url)
+            clm=$(printf '{"iss":"%s","iat":%d,"exp":%d,"aud":"appstoreconnect-v1"}' "$ASC_ISSUER" "$now" $((now + 600)) | b64url)
+            # openssl gives a DER signature; a JWT needs the raw 64-byte r||s
+            sig=$(printf '%s.%s' "$hdr" "$clm" | openssl dgst -sha256 -sign "$key" | python3 -c '
+          import sys
+          d = sys.stdin.buffer.read(); i = 2 if d[1] < 0x80 else 3
+          def part(i):
+              n = d[i + 1]; v = d[i + 2:i + 2 + n]; return v[-32:].rjust(32, b"\0"), i + 2 + n
+          r, i = part(i); s, _ = part(i); sys.stdout.buffer.write(r + s)' | b64url)
+            rm -f "$key"
+            jwt="$hdr.$clm.$sig"
+            app=$(curl -sfg --retry 4 --retry-delay 10 --retry-all-errors -H "Authorization: Bearer $jwt" "https://api.appstoreconnect.apple.com/v1/apps?filter[bundleId]=$bid" | jq -r '.data[0].id // empty') || return 1
+            [ -n "$app" ] || return 1
+            curl -sfg --retry 4 --retry-delay 10 --retry-all-errors -H "Authorization: Bearer $jwt" "https://api.appstoreconnect.apple.com/v1/builds?filter[app]=$app&fields[builds]=version&sort=-uploadedDate&limit=200" \
+              | jq -r '.data[].attributes.version' | grep -E '^[0-9]+$' | sort -n | tail -1
+          }
+          if ASC_MAX=$(asc_highest_build) && [ -n "$ASC_MAX" ]; then
+            if [ "$B" -le "$ASC_MAX" ]; then
+              echo "::notice title=Build number raised::App Store Connect already has build $ASC_MAX, so this build is $((ASC_MAX + 1)) instead of $B."
+              B=$((ASC_MAX + 1))
+            else
+              echo "App Store Connect's highest build is $ASC_MAX: build $B is new."
+            fi
+          else
+            echo "Couldn't check App Store Connect's build numbers (no App Store Connect secrets, or Apple unreachable): keeping build $B."
+          fi
+
+          {
+            echo "old_version=$CUR_V"; echo "old_build=$CUR_B"
+            echo "new_version=$V"; echo "new_build=$B"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Current: version $CUR_V, build $CUR_B. This build: version $V, build $B."
+
+          # Use the latest kit: a Unity game's manifest follows a kit branch (…com.ogsoftware.kit#v1). Unity builds whatever
+          # commit packages-lock.json pins, so pin the branch's newest commit there; the commit below then records it.
+          KIT_MSG=""
+          pin_latest_kit() {
+            local m=Packages/manifest.json l=Packages/packages-lock.json url ref repo sha
+            [ -f "$m" ] && [ -f "$l" ] || return 0
+            url=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['dependencies'].get('com.ogsoftware.kit',''))" "$m")
+            case "$url" in *'#'*) ;; *) return 0 ;; esac
+            ref="${url##*#}"
+            if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then echo "The manifest pins the kit to commit $ref: nothing to update."; return 0; fi
+            repo="${url%%\?*}"; repo="${repo%%#*}"
+            if [ -n "${KIT_TOKEN:-}" ]; then repo="${repo/https:\/\//https://x-access-token:$KIT_TOKEN@}"; fi
+            sha=$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref^{}" "refs/tags/$ref" 2>/dev/null | awk 'NR==1{print $1}')
+            if [ -z "$sha" ]; then echo "::warning title=Kit not updated::Couldn't read the kit's $ref (no KIT_TOKEN, or GitHub unreachable): building with the kit commit already in packages-lock.json."; return 0; fi
+            KIT_SHA="$sha" KIT_URL="$url" python3 - "$l" <<'PY'
+          import json, os, sys
+          p = sys.argv[1]
+          d = json.load(open(p))
+          deps = d.setdefault("dependencies", {})
+          k = deps.get("com.ogsoftware.kit")
+          if k is None:
+              # no entry yet: give Unity one with the commit (it fills in the package's own dependencies when it resolves)
+              k = deps["com.ogsoftware.kit"] = {"version": os.environ["KIT_URL"], "depth": 0, "source": "git", "dependencies": {}}
+          k["version"] = os.environ["KIT_URL"]
+          k["hash"] = os.environ["KIT_SHA"]
+          open(p, "w").write(json.dumps(d, indent=2) + "\n")
+          PY
+            if git diff --quiet -- "$l"; then echo "The kit is already at the newest $ref commit (${sha:0:7})."
+            else echo "Kit: using the newest $ref commit ${sha:0:7}."; KIT_MSG="OG Kit $ref ${sha:0:7}"; fi
+            { echo "### OG Kit"; echo "Built with the kit's $ref at \`${sha:0:7}\` (pinned in Packages/packages-lock.json)."; } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          }
+          if [ "${USE_LATEST_KIT:-true}" = "true" ] && [ "$INCREMENT" != "skip" ]; then pin_latest_kit; fi
+
+          if [ "$V" = "$CUR_V" ] && [ "$B" = "$CUR_B" ] && [ -z "$KIT_MSG" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          write_version "$V" "$B"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          MSG="Version $V (build $B)"
+          [ "$V" = "$CUR_V" ] && [ "$B" = "$CUR_B" ] && MSG="$KIT_MSG" || { [ -n "$KIT_MSG" ] && MSG="$MSG, $KIT_MSG"; }
+          git commit -q -m "$MSG [skip ci]"
+          if ! git push -q origin "HEAD:$BRANCH" 2> push.err; then
+            cat push.err; rm -f push.err
+            echo "::error title=Another build is running::$BRANCH changed while this run was saving version $V (build $B): another build of this app is probably saving its own version right now. Wait for it to finish, then run this again."
+            exit 1
+          fi
+          rm -f push.err
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          { echo "### Version $V (build $B)"; echo "Was $CUR_V (build $CUR_B). Saved as $(git rev-parse --short HEAD) on $BRANCH."; } >> "$GITHUB_STEP_SUMMARY"
+          OG_SCRIPT_EOF
+          cat > "$RUNNER_TEMP/og/version-files.sh" <<'OG_SCRIPT_EOF'   # scripts/version-files.sh in og-workflows
+          #!/usr/bin/env bash
+          # Shared by set-version.sh and undo-version.sh (sourced, run from the repo's root).
+          #   read_version          sets KIND (unity | properties | npm), CUR_V and CUR_B from the project's version files
+          #   write_version V B     writes version V and build number B into them
+          # Unity games: ProjectSettings/ProjectSettings.asset (bundleVersion, AndroidBundleVersionCode, buildNumber)
+          # PinTally:    version.properties (VERSION_NAME, VERSION_CODE)
+          # StoryHub:    package.json (version, buildNumber) and package-lock.json
+          # shellcheck disable=SC2034   # KIND, CUR_V and CUR_B are read by the scripts that source this file
+          PS=ProjectSettings/ProjectSettings.asset
+
+          read_version() {
+            if [ -f "$PS" ]; then
+              KIND=unity
+              CUR_V=$(grep -m1 '^  bundleVersion:' "$PS" | awk '{print $2}')
+              local a i
+              a=$(grep -m1 '^  AndroidBundleVersionCode:' "$PS" | awk '{print $2}')
+              i=$(awk '/^  buildNumber:/{f=1;next} f&&/^    iPhone:/{print $2;exit} f&&!/^    /{exit}' "$PS")
+              CUR_B=$(( ${a:-0} > ${i:-0} ? ${a:-0} : ${i:-0} ))
+            elif [ -f version.properties ]; then
+              KIND=properties
+              CUR_V=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+              CUR_B=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+            elif [ -f package.json ]; then
+              KIND=npm
+              # node when it's there; python3 otherwise (the laptop runner has no Node until a job sets it up)
+              if command -v node > /dev/null; then
+                CUR_V=$(node -p "require('./package.json').version")
+                CUR_B=$(node -p "require('./package.json').buildNumber || 0")
+              else
+                CUR_V=$(python3 -c "import json; print(json.load(open('package.json'))['version'])")
+                CUR_B=$(python3 -c "import json; print(json.load(open('package.json')).get('buildNumber') or 0)")
+              fi
+            else
+              echo "::error::Can't find the version (no ProjectSettings.asset, version.properties or package.json)"; exit 1
+            fi
+          }
+
+          write_version() {
+            local v="$1" b="$2"
+            case "$KIND" in
+              unity)
+                sed -i -E "s/^  bundleVersion: .*/  bundleVersion: $v/; s/^  AndroidBundleVersionCode: .*/  AndroidBundleVersionCode: $b/" "$PS"
+                # every platform's build number (iPhone, tvOS, Standalone, ...) gets the same number
+                awk -v b="$b" '/^  buildNumber:/{f=1;print;next} f&&/^    [A-Za-z]+:/{sub(/:.*/, ": " b);print;next} {f=0;print}' "$PS" > "$PS.tmp"
+                mv "$PS.tmp" "$PS"
+                ;;
+              properties)
+                sed -i -E "s/^VERSION_NAME=.*/VERSION_NAME=$v/; s/^VERSION_CODE=.*/VERSION_CODE=$b/" version.properties
+                ;;
+              npm)
+                V="$v" B="$b" node -e '
+                  const fs = require("fs");
+                  for (const f of ["package.json", "package-lock.json"]) {
+                    if (!fs.existsSync(f)) continue;
+                    const j = JSON.parse(fs.readFileSync(f, "utf8"));
+                    j.version = process.env.V;
+                    if (f === "package.json") j.buildNumber = Number(process.env.B);
+                    else if (j.packages && j.packages[""]) j.packages[""].version = process.env.V;
+                    fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n");
+                  }'
+                ;;
+            esac
+          }
+          OG_SCRIPT_EOF
+          bash "$RUNNER_TEMP/og/set-version.sh"
