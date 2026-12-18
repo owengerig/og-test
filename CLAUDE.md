@@ -1,0 +1,52 @@
+# og-test: notes for Claude
+
+Part of OG Software's tooling (see README.md).
+
+## Rules for every chat in this repo
+
+1. **Never run, re-run or dispatch a GitHub Actions workflow** without Owen's explicit OK for that specific run.
+   (Pushes may start push-triggered checks; that's expected.)
+2. **Never delete or move version tags** (`v1.2.0`), and never push to, force-push or delete the major-version
+   branches (`v1`, `v2`) of the kit, the OG Core or og-content. Only their Release workflows move them.
+3. **Never bump versions by hand.** Apps: the **Store release** checkbox on the build forms does it. Kit / OG Core:
+   write changes under `## Unreleased` in the CHANGELOG; the Release workflow sets the version.
+4. Say so **before** making a kit or OG Core change that is **breaking** (a game or app on `v1` would no longer compile
+   or work): that needs a major release (`v2`), which is Owen's decision.
+5. The README's **TODO** section is a numbered list with no checkboxes (one numbering per repo), so Owen can say
+   "TODO N is done"; when an item is removed, renumber the ones after it. Items for every project get a copy in
+   each project's README.
+6. Secrets, keys, signing files and anything that needs backing up never go in a repo: they live in
+   `C:\og\vault\software secrets` on Owen's PC.
+7. **Store listings:** every app's store age rating and privacy answers say cartoon violence only, no blood, crude
+   humour or profanity, no gambling, no ads, no analytics (only the stores' own services), no copyrighted characters
+   or brands, and no chat between players. Content or a feature that changes any of that is fine, but say so: the
+   age-rating and privacy answers in Google Play, App Store Connect and Partner Center must be updated before that
+   build is published.
+8. These repos belong to the personal GitHub account **owengerig**; never use or give access to any other account
+   (never the work account OwenG-AVISPL).
+9. **Commits** are authored `OG Software <owengerig@hotmail.com>`, with no Claude co-author or session lines.
+   Changes go in pull requests that the chat merges once the checks pass, unless Owen says to wait (see rule 10).
+10. **Shared code reaches apps only through a release.** Kit and OG Core changes go on their `main`; games and apps
+    get them only after Owen runs that repo's Release (which moves `v1`). A game change that needs unreleased kit or
+    core code waits for that release (leave its PR open and say so). Games and apps always point at `v1`, never
+    `main`, in what's committed (a local `#main` is fine for testing). Commit `packages-lock.json` /
+    `.og-core-version` with the change that updates them.
+11. **Third-party assets are documented.** When a repo gets new third-party content (art, models, sounds, music,
+    fonts, code or packages someone else made), add it to the README's **Third-party assets** section in the same PR:
+    the pack and its author, the licence, what it's used for and where the files are. Check the licence first: files
+    whose licence forbids public repos never go in og-content or any other public repo.
+12. **Links.** Whenever a URL is relevant to what Owen asks (a store page, a console page, docs, a PR, a run), include
+    the link.
+13. **PowerShell for what the chat can't do.** When an operation can't be done from the chat but Owen could do it on
+    his PC, post the PowerShell code for it (ready to paste, with the paths filled in).
+14. **Testing plan, automated wherever possible.** Every app and game has a testing plan in `docs/TESTING.md`,
+    linked near the top of its README (tests with IDs such as `NS-12`, no checkboxes). **Automate every test that can
+    be automated** (unit tests for rules and maths, engine tests such as Unity's Test Framework or Unreal's Automation
+    tests, UI and screenshot tests, API tests against a test server) and run them on every pull request; the plan says
+    which tests are automated and where. Only what truly needs a person stays manual (how it looks and feels, real
+    devices, store purchases, two-phone online play). A pull request that adds or changes a feature, or fixes a bug
+    that reached testers, updates the plan and adds or updates its automated tests in the same PR (a fixed bug gets a
+    test that would have caught it). Before a **Store release** build is submitted, the automated tests pass and the
+    manual tests are run, with the result added to the plan's log.
+
+How building, versions, store releases, tags and rebuilding work: project-default-unity's `docs/RELEASING.md`.
